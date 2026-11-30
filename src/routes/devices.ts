@@ -9,6 +9,36 @@ const router = express.Router();
 
 // Legacy unauthenticated database reset endpoints were removed.
 
+
+// Admin-only meter registry.
+router.get('/registry', authenticateToken, requireAdmin, async (_req: Request, res: Response) => {
+  try {
+    const result = await pool.query(`SELECT device_id AS "deviceId", current_balance AS balance, status, assignment_status AS "assignmentStatus", meter_purpose AS "meterPurpose", last_seen_at AS "lastSeenAt", last_updated AS "lastUpdated" FROM devices ORDER BY device_id ASC`);
+    const now = Date.now();
+    return res.setHeader('Cache-Control', 'no-store').json({ success: true, devices: result.rows.map((row: any) => ({ ...row, balance: Number(row.balance || 0), status: row.status === 'ONLINE' && row.lastSeenAt && now - new Date(row.lastSeenAt).getTime() <= 5000 ? 'ONLINE' : 'OFFLINE' })) });
+  } catch (error) { console.error('Admin meter registry error:', error); return res.status(500).json({ success: false, error: 'Unable to load the meter registry.' }); }
+});
+
+router.post('/:deviceId/reset-balance', authenticateToken, requireAdmin, async (req: Request, res: Response) => {
+  const deviceId = String(req.params.deviceId || '').trim();
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{2,49}$/.test(deviceId)) return res.status(400).json({ success: false, error: 'Invalid meter ID.' });
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const found = await client.query(`SELECT current_balance AS balance, status, last_seen_at AS "lastSeenAt" FROM devices WHERE device_id = $1 FOR UPDATE`, [deviceId]);
+    if (!found.rows.length) { await client.query('ROLLBACK'); return res.status(404).json({ success: false, error: 'Meter not found in the device registry.' }); }
+    const meter = found.rows[0];
+    const fresh = meter.lastSeenAt && Date.now() - new Date(meter.lastSeenAt).getTime() <= 5000;
+    if (meter.status !== 'ONLINE' || !fresh) { await client.query('ROLLBACK'); return res.status(409).json({ success: false, code: 'DEVICE_OFFLINE', error: 'This meter is offline. Reconnect it before resetting its balance.' }); }
+    const previousBalance = Number(meter.balance || 0);
+    await client.query(`UPDATE devices SET current_balance = 0, balance_reset_requested_at = NOW(), last_updated = NOW() WHERE device_id = $1`, [deviceId]);
+    await client.query(`INSERT INTO device_balance_resets (device_id, owner_id, previous_balance, new_balance) SELECT device_id, owner_id, $2, 0 FROM devices WHERE device_id = $1`, [deviceId, previousBalance]);
+    await client.query('COMMIT');
+    return res.json({ success: true, deviceId, balance: 0, previousBalance, message: 'Balance reset requested. The online meter will apply zero balance on its next HTTPS heartbeat.' });
+  } catch (error) { try { await client.query('ROLLBACK'); } catch (_) {} console.error('Admin meter balance reset error:', error); return res.status(500).json({ success: false, error: 'Unable to reset meter balance.' }); }
+  finally { client.release(); }
+});
+
 router.get('/:deviceId', authenticateToken, requireAdmin, async (req: Request, res: Response) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   let client;
