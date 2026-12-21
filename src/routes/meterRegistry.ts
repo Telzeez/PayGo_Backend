@@ -2,6 +2,7 @@ import express, { Response } from 'express';
 import crypto from 'crypto';
 import pool from '../db.js';
 import { authenticateToken, AuthenticatedRequest } from '../middlewares/authMiddleware.js';
+import { getEffectiveDeviceStatus } from '../utils/deviceStatus.js';
 
 const router = express.Router();
 router.use(authenticateToken);
@@ -9,14 +10,7 @@ router.use(authenticateToken);
 const validDeviceId = (value: unknown): value is string =>
   typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{2,49}$/.test(value.trim());
 
-// Match the owner dashboard's heartbeat freshness rule for both owned and buyer-linked meters.
-const HEARTBEAT_TTL_MS = 5_000;
-function getEffectiveDeviceStatus(status: string | null | undefined, lastSeenAt: string | Date | null | undefined): 'ONLINE' | 'OFFLINE' {
-  if (status !== 'ONLINE' || !lastSeenAt) return 'OFFLINE';
-  const lastSeenMs = new Date(lastSeenAt).getTime();
-  const ageMs = Date.now() - lastSeenMs;
-  return Number.isFinite(lastSeenMs) && ageMs >= 0 && ageMs <= HEARTBEAT_TTL_MS ? 'ONLINE' : 'OFFLINE';
-}
+// Status calculation is shared with the owner and admin device routes.
 
 // A registered meter can only be claimed for the purpose provisioned in the registry.
 // The client never chooses or changes a meter's purpose.
