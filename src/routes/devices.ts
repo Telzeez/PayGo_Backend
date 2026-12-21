@@ -4,6 +4,7 @@ import crypto from 'crypto';
 import pool from '../db.js';
 import { Device, Transaction } from '../types/index.js';
 import { authenticateDevice, authenticateToken, requireAdmin } from '../middlewares/authMiddleware.js';
+import { getEffectiveDeviceStatus, isHeartbeatFresh } from '../utils/deviceStatus.js';
 
 const router = express.Router();
 
@@ -14,8 +15,7 @@ const router = express.Router();
 router.get('/registry', authenticateToken, requireAdmin, async (_req: Request, res: Response) => {
   try {
     const result = await pool.query(`SELECT device_id AS "deviceId", current_balance AS balance, status, assignment_status AS "assignmentStatus", meter_purpose AS "meterPurpose", last_seen_at AS "lastSeenAt", last_updated AS "lastUpdated" FROM devices ORDER BY device_id ASC`);
-    const now = Date.now();
-    return res.setHeader('Cache-Control', 'no-store').json({ success: true, devices: result.rows.map((row: any) => ({ ...row, balance: Number(row.balance || 0), status: row.status === 'ONLINE' && row.lastSeenAt && now - new Date(row.lastSeenAt).getTime() <= 5000 ? 'ONLINE' : 'OFFLINE' })) });
+    return res.setHeader('Cache-Control', 'no-store').json({ success: true, devices: result.rows.map((row: any) => ({ ...row, balance: Number(row.balance || 0), status: getEffectiveDeviceStatus(row.status, row.lastSeenAt) })) });
   } catch (error) { console.error('Admin meter registry error:', error); return res.status(500).json({ success: false, error: 'Unable to load the meter registry.' }); }
 });
 
@@ -28,7 +28,7 @@ router.post('/:deviceId/reset-balance', authenticateToken, requireAdmin, async (
     const found = await client.query(`SELECT current_balance AS balance, status, last_seen_at AS "lastSeenAt" FROM devices WHERE device_id = $1 FOR UPDATE`, [deviceId]);
     if (!found.rows.length) { await client.query('ROLLBACK'); return res.status(404).json({ success: false, error: 'Meter not found in the device registry.' }); }
     const meter = found.rows[0];
-    const fresh = meter.lastSeenAt && Date.now() - new Date(meter.lastSeenAt).getTime() <= 5000;
+    const fresh = isHeartbeatFresh(meter.lastSeenAt);
     if (meter.status !== 'ONLINE' || !fresh) { await client.query('ROLLBACK'); return res.status(409).json({ success: false, code: 'DEVICE_OFFLINE', error: 'This meter is offline. Reconnect it before resetting its balance.' }); }
     const previousBalance = Number(meter.balance || 0);
     await client.query(`UPDATE devices SET current_balance = 0, balance_reset_requested_at = NOW(), last_updated = NOW() WHERE device_id = $1`, [deviceId]);
@@ -74,22 +74,14 @@ router.get('/:deviceId', authenticateToken, requireAdmin, async (req: Request, r
     const lastSeenAt = balanceResult.rows[0].last_seen_at;
     const lastUpdated = balanceResult.rows[0].last_updated;
 
-    // The firmware sends heartbeats every two seconds. Mark the meter offline
-    // when no successful heartbeat has arrived within five seconds.
-    const HEARTBEAT_TTL_MS = 5_000;
-    let status = rawStatus;
-    if (rawStatus === 'ONLINE') {
-      const msAgo = lastSeenAt
-        ? Date.now() - new Date(lastSeenAt).getTime()
-        : Infinity;
-      if (msAgo > HEARTBEAT_TTL_MS) {
-        status = 'OFFLINE';
-        // Persist the corrected status inside the open transaction
-        await client.query(
-          `UPDATE devices SET status = 'OFFLINE', last_updated = NOW() WHERE device_id = $1`,
-          [deviceId]
-        );
-      }
+    // Apply the same 15-second heartbeat freshness rule used by all dashboards.
+    const status = getEffectiveDeviceStatus(rawStatus, lastSeenAt);
+    if (rawStatus === 'ONLINE' && status === 'OFFLINE') {
+      // Persist the corrected status inside the open transaction.
+      await client.query(
+        `UPDATE devices SET status = 'OFFLINE', last_updated = NOW() WHERE device_id = $1`,
+        [deviceId]
+      );
     }
 
     // STEP 3: Execute ledger history slice extraction inside the locked transaction timeline
