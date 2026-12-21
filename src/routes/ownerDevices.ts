@@ -3,23 +3,12 @@ import crypto from 'crypto';
 import { sendMeterActivationEmail } from '../services/email.js';
 import pool from '../db.js';
 import { authenticateToken, AuthenticatedRequest } from '../middlewares/authMiddleware.js';
+import { getEffectiveDeviceStatus, isHeartbeatFresh } from '../utils/deviceStatus.js';
 
 const router = express.Router();
 router.use(authenticateToken);
 
-// Keep owner-facing status consistent with the device heartbeat endpoint.
-const HEARTBEAT_TTL_MS = 5_000;
-function getEffectiveDeviceStatus(
-  status: string | null | undefined,
-  lastSeenAt: string | Date | null | undefined
-): 'ONLINE' | 'OFFLINE' {
-  if (status !== 'ONLINE' || !lastSeenAt) return 'OFFLINE';
-  const lastSeenMs = new Date(lastSeenAt).getTime();
-  const ageMs = Date.now() - lastSeenMs;
-  return Number.isFinite(lastSeenMs) && ageMs >= 0 && ageMs <= HEARTBEAT_TTL_MS
-    ? 'ONLINE'
-    : 'OFFLINE';
-}
+// Status calculation is shared with the admin registry and meter inventory.
 
 // Platform-controlled provisioning. The meter must already exist in the device registry.
 router.post('/:deviceId/provision', async (req: AuthenticatedRequest, res: Response) => {
@@ -486,8 +475,7 @@ router.post('/:deviceId/reset-balance', async (req: AuthenticatedRequest, res: R
     }
 
     const meter = result.rows[0];
-    const isFresh = meter.lastSeenAt &&
-      Date.now() - new Date(meter.lastSeenAt).getTime() <= 30_000;
+    const isFresh = isHeartbeatFresh(meter.lastSeenAt);
     if (meter.status !== 'ONLINE' || !isFresh) {
       await client.query(
         `UPDATE devices SET status = 'OFFLINE'
